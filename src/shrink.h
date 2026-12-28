@@ -13,3 +13,4 @@ void shr_forget(struct shr *, struct shr_src *);
 int  shr_target(struct shr *, struct shr_dst *);                       /* set w, h and ten first */
 void shr_drop(struct shr *, struct shr_dst *);
 int  shr_run(struct shr *, struct shr_src *, struct shr_dst *, const struct shr_job *);   /* returns when the picture is ready */
+int  shr_read(struct shr *, struct shr_dst *, uint8_t *const plane[2], const uint32_t pitch[2], int w, int h);   /* copy a finished picture to normal memory */

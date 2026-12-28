@@ -30,31 +30,56 @@ To keep it, copy the lines of [mpv.conf](mpv.conf) to `~/.config/mpv/mpv.conf` a
 - **`profile=fast`**: with mpv's normal settings the same 24 fps film dropped 94 frames in 7 seconds.
 - **the `uhd60` profile**: at 50 and 60 fps it lets the driver make the pictures half as big first. Without it about 9% of the frames are lost.
 
+## Where it was tested
+
+| | Pi 500+, Ubuntu 26.04 | Pi 5, Raspberry Pi OS (bookworm) |
+|---|---|---|
+| Linux / Mesa / libva | 7.0.0-1024-raspi / 26.2 / 2.23 | 6.12 (rpt) / 24.2 / 2.17 |
+| Decoding | yes | yes, 96 of 96 pictures the same as FFmpeg's own decoder |
+| Making pictures smaller, all sizes | yes | yes |
+| Playing in mpv | yes | not tried, only decoding |
+
+On Raspberry Pi OS with FFmpeg 5.1 add `-threads 1`: with more threads that version stops with an error of its own (`stash_hwaccel`).
+
 ## What it does not do
 
-- Only H.265, 8 and 10 bit 4:2:0, up to 4096x4096. The chip has nothing for VP9, AV1 or H.264, so **YouTube gets no faster**.
-- Firefox and Chromium were not tried. Their video processes are sandboxed and probably cannot reach the chip.
-- More than about 370 Mbit/s at 4K is too much for the chip: a 428 Mbit/s, 30 fps clip ran at 26.
-- 4K at 60 fps on a 4K screen is too slow, because unpacking 10-bit pictures at full size keeps the graphics chip busy for most of each frame.
-- It has not been watched on a real screen yet, and it was not tested on Raspberry Pi OS, on other Pi 5 models, or with real films. All clips were made for the test or come from the [Ultra Video Group](https://ultravideo.fi/).
-- It survived a few dozen damaged files, but nobody has checked it properly for security. Be careful with files from strangers.
-- Copying made-smaller pictures back to normal memory (`hwdownload`) is not supported.
+**Because the chip cannot:**
 
-If every picture fails on another kernel, try `RPIHEVC_OLD_BITS=1`: kernels disagree on how the length of a slice is counted.
+- Only H.265, 8 and 10 bit 4:2:0, up to 4096x4096. There is nothing in the Pi 5 for VP9, AV1 or H.264, so **YouTube gets no faster**.
+- More than about 370 Mbit/s at 4K: a 428 Mbit/s, 30 fps clip ran at 26.
+- 4K at 60 fps on a 4K screen. Drawing one full 1080p layer takes the graphics chip about 5 ms, and a 4K layer is four times that.
+
+**Because browsers do not let it:**
+
+- **Firefox 162**: its sandbox keeps the driver file and the video device out of reach. With the sandbox off for a test, the driver loaded, but Firefox still kept hardware decoding switched off. Do not switch the sandbox off for this.
+- **Chromium 156** (Raspberry Pi's package, on Ubuntu): says it cannot play H.265 at all.
+
+**Not known yet:**
+
+- Nobody has watched it on a real screen. All playing was measured on a hidden 1920x1080 desktop.
+- Films from discs or phones. The clips were a [camera shot of the Ultra Video Group](https://ultravideo.fi/), versions of it, and pictures made by a computer.
+
+## Safety
+
+A video file is untrusted data, so the driver was attacked on purpose. [tests/fuzz.c](tests/fuzz.c) damages real clips at random and then uses the pictures in every way the driver offers, while the compiler's address checker watches each memory access. About 1,900 rounds with 12 clips and 31,000 pictures, the last 360 rounds with the published code, gave no memory error and no hang.
+
+Reading the code first had found two real holes, both fixed: a slice with nothing after its header was given to the kernel with a length of 4 billion bits, and a picture size above 4096 was not refused. The attack then found that closing the chip in the middle of a picture upsets the kernel; the driver now waits.
+
+That is a serious test, not a guarantee. The kernel's own driver is outside of it. Only damaged *files* were tried, not a program that calls the driver with bad intentions.
 
 ## How it works
 
 1. **[src/rpihevc_drv_video.c](src/rpihevc_drv_video.c)** takes the already parsed stream from FFmpeg (VA-API) and hands it to the kernel's `rpi-hevc-dec` driver (V4L2 stateless requests). Finished pictures stay where the chip wrote them and are passed on without copying.
 2. **[src/shrink.c](src/shrink.c)** is VA-API "video processing" with Vulkan: it reads the chip's column layout (SAND128, three 10-bit samples in 32 bits) straight from memory and writes a smaller NV12 or P010 picture. 4K to 1080p takes 3.6 ms.
 
-`make test` (needs `libegl-dev libgles-dev libgbm-dev`) checks the second part dot by dot against a plain calculation and times it. For 4K 10-bit to 1080p every value is exact.
+`make test` (needs `libegl-dev libgles-dev libgbm-dev`) checks the second part dot by dot against a plain calculation and times it. For 4K 10-bit to 1080p every value is exact. `make fuzz CLIP=some.mkv` (needs `libavformat-dev`) attacks the driver.
 
 | Variable | |
 |---|---|
 | `RPIHEVC_QUIET=1` | no messages |
 | `RPIHEVC_STATS=1` | how many pictures were made smaller, and how long each took |
 | `RPIHEVC_PLAIN=1` | names the layout the way Mesa announces it, for `--vo=dmabuf-wayland` (8 bit only on KDE) |
-| `RPIHEVC_OLD_BITS=1` | see above |
+| `RPIHEVC_OLD_BITS=1` or `0` | how the length of a slice is counted. Kernels disagree; the driver finds out by itself with the first picture, which can leave one line in the kernel log |
 
 **[How it was made](docs/PROCESS.md)**: every step, including the guesses that were wrong.
 

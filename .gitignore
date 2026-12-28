@@ -1,2 +1,4 @@
 *.so
 tests/shrink_test
+tests/fuzz
+tests/checked/

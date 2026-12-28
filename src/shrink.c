@@ -3,6 +3,7 @@
 #include "shrink.h"
 #include "shrink.vert.h"
 #include "shrink.frag.h"
+#include "whole.frag.h"
 #include "wide.frag.h"
 #include <vulkan/vulkan.h>
 #include <drm/drm_fourcc.h>
@@ -21,10 +22,11 @@
   X(UpdateDescriptorSets) X(CreateCommandPool) X(DestroyCommandPool) X(AllocateCommandBuffers) X(CreateFence) X(DestroyFence) X(CreateBuffer) X(DestroyBuffer) X(GetBufferMemoryRequirements) \
   X(AllocateMemory) X(FreeMemory) X(BindBufferMemory) X(GetMemoryFdPropertiesKHR) X(GetMemoryFdKHR) X(CreateImage) X(DestroyImage) X(GetImageMemoryRequirements) X(BindImageMemory) \
   X(GetImageSubresourceLayout) X(CreateImageView) X(DestroyImageView) X(CreateFramebuffer) X(DestroyFramebuffer) X(BeginCommandBuffer) X(EndCommandBuffer) X(CmdBeginRenderPass) \
-  X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(QueueSubmit) X(WaitForFences) X(ResetFences) X(DeviceWaitIdle)
+  X(CmdEndRenderPass) X(CmdBindPipeline) X(CmdBindDescriptorSets) X(CmdPushConstants) X(CmdSetViewport) X(CmdSetScissor) X(CmdDraw) X(QueueSubmit) X(WaitForFences) X(ResetFences) X(DeviceWaitIdle) X(GetPhysicalDeviceFormatProperties2) X(MapMemory) X(CmdCopyImageToBuffer) X(CmdPipelineBarrier) X(InvalidateMappedMemoryRanges)
 struct shr {
   void *lib; pthread_mutex_t m; VkInstance in; VkPhysicalDevice pd; VkDevice d; VkQueue q; VkDescriptorSetLayout sl; VkPipelineLayout pl; VkDescriptorPool dp; VkCommandPool cp; VkCommandBuffer cb; VkFence f;
   VkRenderPass rp[2][2]; VkPipeline pipe[2][2][2][2];                   /* [out 10][colour plane] and [half size][in 10][out 10][colour plane] */
+  VkBuffer back; VkDeviceMemory backm; uint8_t *backp; size_t backn; int coherent;   /* for copying pictures back */
   VkRenderPass wrp; VkPipeline wide[2]; unsigned long runs, quick; double ms;
 #define X(n) PFN_vk##n n;
   FNS(X)
@@ -34,7 +36,7 @@ struct shr_src { VkBuffer b; VkDeviceMemory m; VkDescriptorSet s; };
 struct target { VkImage im[2], wim[2]; VkDeviceMemory m[2]; VkImageView v[2], wv[2]; VkFramebuffer fb[2], wfb[2]; int wide; };   /* w..: the same memory seen as 64-bit dots */
 struct push { float scale[2], off[2]; int32_t lo[2], hi[2], base, colh; };
 #define T(n) .sType = VK_STRUCTURE_TYPE_##n
-static const VkFormat fmt[2][2] = { { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM }, { VK_FORMAT_R16_UNORM, VK_FORMAT_R16G16_UNORM } };
+static const VkFormat fmt[2][2] = { { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM }, { VK_FORMAT_R16_UINT, VK_FORMAT_R16G16_UINT } };   /* whole numbers: Mesa 24 cannot draw into R16_UNORM, and the bytes are the same */
 
 static int pass(struct shr *s, VkFormat f, VkRenderPass *p) {
   VkAttachmentDescription at = { .format = f, .samples = 1, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -59,15 +61,16 @@ static int pipeline(struct shr *s, VkShaderModule vs, VkShaderModule fs, const i
 }
 static int module(struct shr *s, const uint32_t *code, size_t n, VkShaderModule *m) { VkShaderModuleCreateInfo a = { T(SHADER_MODULE_CREATE_INFO), .codeSize = n, .pCode = code }; return s->CreateShaderModule(s->d, &a, NULL, m); }
 static int pipelines(struct shr *s) {
-  VkShaderModule vs = 0, fs = 0, ws = 0; int bad = module(s, shrink_vert, sizeof shrink_vert, &vs) || module(s, shrink_frag, sizeof shrink_frag, &fs) || module(s, wide_frag, sizeof wide_frag, &ws);
+  VkShaderModule vs = 0, fs = 0, is = 0, ws = 0; int bad = module(s, shrink_vert, sizeof shrink_vert, &vs) || module(s, shrink_frag, sizeof shrink_frag, &fs) || module(s, whole_frag, sizeof whole_frag, &is) || module(s, wide_frag, sizeof wide_frag, &ws);
   for (int o = 0; o < 2 && !bad; o++) for (int uv = 0; uv < 2 && !bad; uv++) {
     bad = pass(s, fmt[o][uv], &s->rp[o][uv]);
-    for (int i = 0; i < 4 && !bad; i++) bad = pipeline(s, vs, fs, (int32_t[4]){ i & 1, uv, o, i >> 1 }, s->rp[o][uv], &s->pipe[i >> 1][i & 1][o][uv]);
+    for (int i = 0; i < 4 && !bad; i++) bad = pipeline(s, vs, o ? is : fs, (int32_t[4]){ i & 1, uv, o, i >> 1 }, s->rp[o][uv], &s->pipe[i >> 1][i & 1][o][uv]);
   }
   if (!bad) bad = pass(s, VK_FORMAT_R16G16B16A16_UINT, &s->wrp);
   for (int uv = 0; uv < 2 && !bad; uv++) bad = pipeline(s, vs, ws, (int32_t[4]){ 1, uv, 1, 1 }, s->wrp, &s->wide[uv]);
   if (vs) s->DestroyShaderModule(s->d, vs, NULL);
   if (fs) s->DestroyShaderModule(s->d, fs, NULL);
+  if (is) s->DestroyShaderModule(s->d, is, NULL);
   if (ws) s->DestroyShaderModule(s->d, ws, NULL);
   return bad;
 }
@@ -85,6 +88,12 @@ struct shr *shr_open(void) {
   VkPhysicalDevice pd[8]; uint32_t n = 8; if (s->EnumeratePhysicalDevices(s->in, &n, pd) < 0) goto bad;
   for (uint32_t i = 0; i < n; i++) { VkPhysicalDeviceProperties p; s->GetPhysicalDeviceProperties(pd[i], &p); if (!strncmp(p.deviceName, "V3D", 3)) s->pd = pd[i]; }
   if (!s->pd) goto bad;
+  for (int k = 0; k < 5; k++) {                                          /* never draw into something the driver does not offer: that hangs the graphics chip */
+    VkFormat f = k < 4 ? fmt[k >> 1][k & 1] : VK_FORMAT_R16G16B16A16_UINT; VkDrmFormatModifierPropertiesEXT m[8]; VkDrmFormatModifierPropertiesListEXT l = { T(DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT), .drmFormatModifierCount = 8, .pDrmFormatModifierProperties = m };
+    VkFormatProperties2 q = { T(FORMAT_PROPERTIES_2), .pNext = &l }; s->GetPhysicalDeviceFormatProperties2(s->pd, f, &q); int ok = 0;
+    for (uint32_t i = 0; i < l.drmFormatModifierCount; i++) ok |= m[i].drmFormatModifier == DRM_FORMAT_MOD_BROADCOM_UIF && m[i].drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+    if (!ok) goto bad;
+  }
   float one = 1; VkDeviceQueueCreateInfo qc = { T(DEVICE_QUEUE_CREATE_INFO), .queueCount = 1, .pQueuePriorities = &one };
   const char *ex[] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier", "VK_KHR_image_format_list" };
   VkDeviceCreateInfo dc = { T(DEVICE_CREATE_INFO), .queueCreateInfoCount = 1, .pQueueCreateInfos = &qc, .enabledExtensionCount = 4, .ppEnabledExtensionNames = ex };
@@ -111,6 +120,8 @@ void shr_close(struct shr *s) {
     for (int o = 0; o < 2; o++) for (int u = 0; u < 2; u++) { for (int i = 0; i < 4; i++) if (s->pipe[i >> 1][i & 1][o][u]) s->DestroyPipeline(s->d, s->pipe[i >> 1][i & 1][o][u], NULL); if (s->rp[o][u]) s->DestroyRenderPass(s->d, s->rp[o][u], NULL); }
     for (int u = 0; u < 2; u++) if (s->wide[u]) s->DestroyPipeline(s->d, s->wide[u], NULL);
     if (s->wrp) s->DestroyRenderPass(s->d, s->wrp, NULL);
+    if (s->back) s->DestroyBuffer(s->d, s->back, NULL);
+    if (s->backm) s->FreeMemory(s->d, s->backm, NULL);
     if (s->f) s->DestroyFence(s->d, s->f, NULL);
     if (s->cp) s->DestroyCommandPool(s->d, s->cp, NULL);
     if (s->dp) s->DestroyDescriptorPool(s->d, s->dp, NULL);
@@ -164,7 +175,7 @@ static int wide_view(struct shr *s, struct shr_dst *o, struct target *t, int i) 
     .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
   if (s->CreateImage(s->d, &ic, NULL, &t->wim[i])) return 0;
   VkImageSubresource sr = { VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, 0, 0 }; s->GetImageSubresourceLayout(s->d, t->wim[i], &sr, &l); s->GetImageMemoryRequirements(s->d, t->wim[i], &q);
-  if (l.rowPitch != o->pitch[i] * 2ull || l.offset != o->off[i] || q.size != o->size[i] || s->BindImageMemory(s->d, t->wim[i], t->m[i], 0)) return 0;
+  if (l.rowPitch != o->pitch[i] * 2ull || l.offset != o->off[i] || q.size > o->size[i] || s->BindImageMemory(s->d, t->wim[i], t->m[i], 0)) return 0;
   VkImageViewCreateInfo vc = { T(IMAGE_VIEW_CREATE_INFO), .image = t->wim[i], .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ic.format, .subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 } };
   if (s->CreateImageView(s->d, &vc, NULL, &t->wv[i])) return 0;
   VkFramebufferCreateInfo fc = { T(FRAMEBUFFER_CREATE_INFO), .renderPass = s->wrp, .attachmentCount = 1, .pAttachments = &t->wv[i], .width = w, .height = h, .layers = 1 };
@@ -178,7 +189,7 @@ int shr_target(struct shr *s, struct shr_dst *o) {
     VkImageDrmFormatModifierListCreateInfoEXT ml = { T(IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT), .drmFormatModifierCount = 1, .pDrmFormatModifiers = &o->mod };
     VkExternalMemoryImageCreateInfo xi = { T(EXTERNAL_MEMORY_IMAGE_CREATE_INFO), .pNext = &ml, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
     VkImageCreateInfo ic = { T(IMAGE_CREATE_INFO), .pNext = &xi, .imageType = VK_IMAGE_TYPE_2D, .format = fmt[!!o->ten][i], .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1, .samples = 1,
-      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
+      .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT };
     if ((bad = s->CreateImage(s->d, &ic, NULL, &t->im[i]))) break;
     s->GetImageMemoryRequirements(s->d, t->im[i], &q);
     VkMemoryDedicatedAllocateInfo de = { T(MEMORY_DEDICATED_ALLOCATE_INFO), .image = t->im[i] }; VkExportMemoryAllocateInfo xa = { T(EXPORT_MEMORY_ALLOCATE_INFO), .pNext = &de, .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT };
@@ -212,8 +223,44 @@ void shr_drop(struct shr *s, struct shr_dst *o) {
   pthread_mutex_unlock(&s->m); free(t); o->p = NULL;
 }
 
+static int submit(struct shr *s) {
+  VkSubmitInfo si = { T(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &s->cb }; int bad = s->QueueSubmit(s->q, 1, &si, s->f); if (bad) return bad;
+  if ((bad = s->WaitForFences(s->d, 1, &s->f, 1, 2000000000ull))) s->DeviceWaitIdle(s->d);
+  s->ResetFences(s->d, 1, &s->f); return bad;
+}
+
+int shr_read(struct shr *s, struct shr_dst *o, uint8_t *const plane[2], const uint32_t pitch[2], int w, int h) {
+  struct target *t = o->p; size_t px = o->ten ? 2 : 1, row = (size_t)((o->w + 1) & ~1) * px, first = row * o->h, all = first + row * ((o->h + 1) / 2); if (!t || w > o->w || h > o->h) return -1;
+  pthread_mutex_lock(&s->m); int bad = 0;
+  if (s->backn < all) {
+    if (s->back) s->DestroyBuffer(s->d, s->back, NULL);
+    if (s->backm) s->FreeMemory(s->d, s->backm, NULL);
+    s->back = 0; s->backm = 0; s->backn = 0;
+    VkBufferCreateInfo bc = { T(BUFFER_CREATE_INFO), .size = all, .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT }; VkMemoryRequirements q; VkPhysicalDeviceMemoryProperties mp; s->GetPhysicalDeviceMemoryProperties(s->pd, &mp);
+    if ((bad = s->CreateBuffer(s->d, &bc, NULL, &s->back))) goto out;
+    s->GetBufferMemoryRequirements(s->d, s->back, &q); int k = -1;
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++) if (q.memoryTypeBits >> i & 1 && mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT && (k < 0 || mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) k = i;
+    VkMemoryAllocateInfo ma = { T(MEMORY_ALLOCATE_INFO), .allocationSize = q.size, .memoryTypeIndex = k };
+    if ((bad = k < 0 || s->AllocateMemory(s->d, &ma, NULL, &s->backm) || s->BindBufferMemory(s->d, s->back, s->backm, 0) || s->MapMemory(s->d, s->backm, 0, VK_WHOLE_SIZE, 0, (void **)&s->backp))) goto out;
+    s->coherent = !!(mp.memoryTypes[k].propertyFlags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT); s->backn = all;
+  }
+  VkCommandBufferBeginInfo bi = { T(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; if ((bad = s->BeginCommandBuffer(s->cb, &bi))) goto out;
+  for (int i = 0; i < 2; i++) {
+    VkBufferImageCopy c = { .bufferOffset = i ? first : 0, .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { i ? (o->w + 1) / 2 : o->w, i ? (o->h + 1) / 2 : o->h, 1 }, .bufferRowLength = i ? (o->w + 1) / 2 : (o->w + 1) & ~1 };
+    s->CmdCopyImageToBuffer(s->cb, t->im[i], VK_IMAGE_LAYOUT_GENERAL, s->back, 1, &c);
+  }
+  VkMemoryBarrier mb = { T(MEMORY_BARRIER), .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT }; s->CmdPipelineBarrier(s->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+  if ((bad = s->EndCommandBuffer(s->cb)) || (bad = submit(s))) goto out;
+  if (!s->coherent) { VkMappedMemoryRange mr = { T(MAPPED_MEMORY_RANGE), .memory = s->backm, .size = VK_WHOLE_SIZE }; s->InvalidateMappedMemoryRanges(s->d, 1, &mr); }
+  for (int y = 0; y < h; y++) memcpy(plane[0] + (size_t)y * pitch[0], s->backp + y * row, w * px);
+  for (int y = 0; y < (h + 1) / 2; y++) memcpy(plane[1] + (size_t)y * pitch[1], s->backp + first + y * row, (size_t)((w + 1) & ~1) * px);
+out:
+  pthread_mutex_unlock(&s->m); return bad ? -1 : 0;
+}
+
 int shr_run(struct shr *s, struct shr_src *r, struct shr_dst *o, const struct shr_job *j) {
-  struct target *t = o->p; int ten = !!o->ten; pthread_mutex_lock(&s->m);
+  struct target *t = o->p; int ten = !!o->ten;
+  pthread_mutex_lock(&s->m);
   VkCommandBufferBeginInfo bi = { T(COMMAND_BUFFER_BEGIN_INFO), .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT }; int bad = s->BeginCommandBuffer(s->cb, &bi);
   int half = !j->x && !j->y && j->w == o->w * 2 && j->h == o->h * 2 && !(o->w & 1) && !(o->h & 1); struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
   float sx = (float)j->w / o->w, sy = (float)j->h / o->h;
@@ -228,8 +275,7 @@ int shr_run(struct shr *s, struct shr_src *r, struct shr_dst *o, const struct sh
     s->CmdSetViewport(s->cb, 0, 1, &vp); s->CmdSetScissor(s->cb, 0, 1, &rb.renderArea); s->CmdDraw(s->cb, 3, 1, 0, 0); s->CmdEndRenderPass(s->cb);
   }
   if (!bad) bad = s->EndCommandBuffer(s->cb);
-  VkSubmitInfo si = { T(SUBMIT_INFO), .commandBufferCount = 1, .pCommandBuffers = &s->cb };
-  if (!bad && !(bad = s->QueueSubmit(s->q, 1, &si, s->f))) { bad = s->WaitForFences(s->d, 1, &s->f, 1, 2000000000ull); if (bad) s->DeviceWaitIdle(s->d); s->ResetFences(s->d, 1, &s->f); }
+  if (!bad) bad = submit(s);
   clock_gettime(CLOCK_MONOTONIC, &t1); s->runs++; s->quick += half && j->ten && t->wide; s->ms += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
   pthread_mutex_unlock(&s->m); return bad ? -1 : 0;
 }

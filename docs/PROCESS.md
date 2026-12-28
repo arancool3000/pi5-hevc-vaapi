@@ -81,9 +81,19 @@ HDR at 30 fps is fine. At 60 fps, fitting the brightness onto an ordinary screen
 - memory and open files steady while a clip repeats
 - `make test`: seven sizes and formats against a plain calculation, 0 faults
 
+## 8. Working through the "does not do" list
+
+The first version came with an honest list of what it could not do. The rest of the day was spent on that list.
+
+- **Copying smaller pictures back to normal memory** was missing. Adding it switched off the fast path without a word: the picture type now needed 64 spare bytes, and a check asked "is it the same size" instead of "does it fit". Only the timing in the test showed it (5.2 instead of 3.6 ms).
+- **Counting the length of a slice** needed a setting by hand. Reading three kernels showed why guessing is delicate: with one mistake the kernel refuses loudly, with the other it quietly cuts off the end of a slice. So the driver starts with the way that can only fail loudly.
+- **Raspberry Pi OS**: decoding was right at once, every picture. Making pictures smaller hung the graphics chip for a second, four times. The first explanation ("free sizes are the problem") was wrong and cost one of those hangs. The real one was a missing question: Mesa 24 cannot draw into `R16_UNORM` and says so, but the program never asked. It now uses whole numbers (`R16_UINT`, the same bytes) and checks every picture type before drawing.
+- **Safety**: see the README. When half of all pictures vanished after one damaged one, a pool that was too small looked likely. More room changed nothing. FFmpeg refuses pictures whose references are missing, unless a player asks for them.
+- **Browsers**: tried and given up. Going further would have meant weakening their sandbox.
+
 ## Still open
 
-- a real screen, real films, and longer than half a minute
+- a real screen, and films from discs and phones
 - giving the pictures directly to the display chip, which can read this layout itself and would need no graphics work at all
 - HDR conversion inside the shrinking step
-- Raspberry Pi OS and browsers
+- playing (not only decoding) on Raspberry Pi OS

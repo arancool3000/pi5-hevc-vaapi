@@ -92,6 +92,9 @@ static struct ctx *C(struct drv *g, VAContextID id) {
 
 static void dec_unref(struct dec *d) {
   if (!d || --d->refs) return;
+  if (d->streaming) for (int i = 0; i < NSLOT; i++) if (d->s[i].queued) {   /* let the chip finish first: the kernel complains if it is closed in the middle of a picture */
+    struct pollfd p = { .fd = d->s[i].rfd, .events = POLLPRI }; poll(&p, 1, 300);
+  }
   int t = OUT; if (d->streaming) xioctl(d->vfd, VIDIOC_STREAMOFF, &t);
   t = CAP;     if (d->streaming) xioctl(d->vfd, VIDIOC_STREAMOFF, &t);
   for (int i = 0; i < NSLOT; i++) { if (d->s[i].map) munmap(d->s[i].map, d->s[i].size); if (d->s[i].rfd > 0) close(d->s[i].rfd); }
@@ -198,6 +201,8 @@ static struct dec *dec_open(struct drv *g, const VAPictureParameterBufferHEVC *p
   f.fmt.pix_mp.width = d->w; f.fmt.pix_mp.height = d->h; f.fmt.pix_mp.pixelformat = d->ten ? FCC_NC30 : FCC_NC12; f.fmt.pix_mp.num_planes = 1;
   if (xioctl(d->vfd, VIDIOC_S_FMT, &f) || f.fmt.pix_mp.pixelformat != (unsigned)(d->ten ? FCC_NC30 : FCC_NC12)) { msg("S_FMT out: %s", strerror(errno)); goto fail; }
   d->colh = f.fmt.pix_mp.plane_fmt[0].bytesperline; d->ah = f.fmt.pix_mp.height; d->size = f.fmt.pix_mp.plane_fmt[0].sizeimage;
+  size_t cols = d->ten ? (d->w + 95) / 96 : (d->w + 127) / 128;      /* everything that reads a picture later relies on this */
+  if (d->ah < d->h || d->colh < d->ah + (d->ah + 1) / 2 || cols * 128 * d->colh > d->size) { msg("the chip's picture layout is not the expected one"); goto fail; }
 
   struct v4l2_requestbuffers r = { .count = NSLOT, .type = OUT, .memory = V4L2_MEMORY_MMAP };
   if (xioctl(d->vfd, VIDIOC_REQBUFS, &r) || r.count < NSLOT) { msg("REQBUFS: %s", strerror(errno)); goto fail; }
@@ -278,15 +283,18 @@ static unsigned raw_offset(const uint8_t *p, unsigned n, unsigned off) {
   return i;
 }
 
-/* Ubuntu's 7.0.0-1024-raspi counts the slice without its header. Raspberry Pi's own rpi-7.0.y source counts from the
-   start of the buffer for these two formats: if every picture fails there, set RPIHEVC_OLD_BITS=1. */
-static int old_bits(void) { static int v = -1; if (v < 0) v = getenv("RPIHEVC_OLD_BITS") != NULL; return v; }
+/* Kernels disagree on bit_size. For these two picture formats Raspberry Pi's kernels (6.12, 6.18, their 7.0) count from the start of the buffer;
+   Ubuntu's 7.0.0-1024-raspi counts the slice alone. The first way on the second kind of kernel always fails loudly, but the second way on the first
+   kind can quietly cut off the end of a slice. So the first way is tried first, the first picture is waited for, and only if that picture then
+   works the other way is the other way kept. RPIHEVC_OLD_BITS=1 or 0 decides it by hand. */
+static int bits_old = 1, bits_known;
 
-static void fill_slice(struct ctx *x, struct v4l2_ctrl_hevc_slice_params *o, const VASliceParameterBufferHEVC *p, const uint8_t *nal, size_t base, const int8_t *map) {
+static int fill_slice(struct ctx *x, struct v4l2_ctrl_hevc_slice_params *o, const VASliceParameterBufferHEVC *p, const uint8_t *nal, size_t base, const int8_t *map) {
   memset(o, 0, sizeof *o);
   unsigned hdr = raw_offset(nal, p->slice_data_size, p->slice_data_byte_offset);
+  if (hdr >= p->slice_data_size || p->num_ref_idx_l0_active_minus1 > 14 || p->num_ref_idx_l1_active_minus1 > 14) return -1;   /* nothing after the header, or more references than there can be */
   o->data_byte_offset = base + hdr; o->bit_size = 8 * (p->slice_data_size - hdr) - 1;
-  if (old_bits()) o->bit_size += 8 * o->data_byte_offset;
+  if (bits_old) o->bit_size += 8 * o->data_byte_offset;
   o->nal_unit_type = nal[0] >> 1 & 63; o->nuh_temporal_id_plus1 = nal[1] & 7;
   o->slice_type = p->LongSliceFlags.fields.slice_type; o->colour_plane_id = p->LongSliceFlags.fields.color_plane_id;
   o->slice_pic_order_cnt = x->pp.CurrPic.pic_order_cnt;
@@ -311,6 +319,7 @@ static void fill_slice(struct ctx *x, struct v4l2_ctrl_hevc_slice_params *o, con
   L(mvd_l1_zero_flag, MVD_L1_ZERO); L(cabac_init_flag, CABAC_INIT); L(collocated_from_l0_flag, COLLOCATED_FROM_L0);
   L(slice_deblocking_filter_disabled_flag, SLICE_DEBLOCKING_FILTER_DISABLED);
   L(slice_loop_filter_across_slices_enabled_flag, SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED); L(dependent_slice_segment_flag, DEPENDENT_SLICE_SEGMENT);
+  return 0;
 }
 
 /* ------------------------------------------------------------------ decoding calls */
@@ -325,6 +334,8 @@ static VAStatus BeginPicture(VADriverContextP c, VAContextID id, VASurfaceID t) 
 static VAStatus picture(struct drv *g, struct ctx *x) {          /* picture parameters came in: get the chip ready */
   const VAPictureParameterBufferHEVC *p = &x->pp; struct dec *d = x->d; int ten = p->bit_depth_luma_minus8 == 2;
   if (p->pic_fields.bits.chroma_format_idc != 1 || p->bit_depth_luma_minus8 != p->bit_depth_chroma_minus8 || (p->bit_depth_luma_minus8 && !ten)) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+  if (p->pic_width_in_luma_samples < 16 || p->pic_height_in_luma_samples < 16 || p->pic_width_in_luma_samples > 4096 || p->pic_height_in_luma_samples > 4096) return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
+  if (p->pic_fields.bits.tiles_enabled_flag && (p->num_tile_columns_minus1 > 19 || p->num_tile_rows_minus1 > 21)) return VA_STATUS_ERROR_INVALID_PARAMETER;
   if (d && (d->dead || d->w != p->pic_width_in_luma_samples || d->h != p->pic_height_in_luma_samples || d->ten != ten)) { dec_unref(d); d = x->d = NULL; }
   if (!d && !(d = x->d = dec_open(g, p))) return VA_STATUS_ERROR_DECODING_ERROR;
   x->slot = slot_get(d); if (x->slot < 0) return VA_STATUS_ERROR_HW_BUSY;
@@ -357,7 +368,8 @@ static VAStatus RenderPicture(VADriverContextP c, VAContextID id, VABufferID *bl
       for (int k = 0; k < x->npend; k++) {
         const VASliceParameterBufferHEVC *p = &x->pend[k];
         if (p->slice_data_size < 3 || (size_t)p->slice_data_offset + p->slice_data_size > len) { r = VA_STATUS_ERROR_INVALID_PARAMETER; break; }
-        fill_slice(x, &x->sl[x->ns++], p, b->data + p->slice_data_offset, x->len + p->slice_data_offset, map);
+        if (fill_slice(x, &x->sl[x->ns], p, b->data + p->slice_data_offset, x->len + p->slice_data_offset, map)) { r = VA_STATUS_ERROR_INVALID_PARAMETER; break; }
+        x->ns++;
       }
       x->npend = 0; memcpy(s->map + x->len, b->data, len); x->len += len;
     }
@@ -381,6 +393,8 @@ static VAStatus shrink(struct drv *g, struct ctx *x) {
   }
   struct shr_job j = { 0, 0, d->w, d->h, d->ten, d->colh, (size_t)d->ah * 128 };
   if (x->have_part) { j.x = x->part.x; j.y = x->part.y; j.w = x->part.width; j.h = x->part.height; } else { j.w = s->w < d->w ? s->w : d->w; j.h = s->h < d->h ? s->h : d->h; }
+  if (!j.x && !j.y && j.w > 2 * o->w && j.w <= 2 * o->w + 3 && j.h >= 2 * o->h && j.h <= 2 * o->h + 3) j.w = 2 * o->w;    /* nearly half: leave out up to three rows or columns */
+  if (!j.x && !j.y && j.w == 2 * o->w && j.h > 2 * o->h && j.h <= 2 * o->h + 3) j.h = 2 * o->h;                             /* and take the quick way */
   if (j.x < 0 || j.y < 0 || j.w < 2 || j.h < 2 || j.x + j.w > d->w || j.y + j.h > d->h) return VA_STATUS_ERROR_INVALID_PARAMETER;
   struct shr_src *q = k->gpu; struct shr_dst *t = o->small; struct shr *h = g->shr; d->refs++; UNLOCK; int bad = shr_run(h, q, t, &j); LOCK; dec_unref(d);
   return bad ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
@@ -415,7 +429,9 @@ static VAStatus EndPicture(VADriverContextP c, VAContextID id) {
     if (q->flags & VA_PICTURE_HEVC_RPS_ST_CURR_AFTER) dp.poc_st_curr_after[dp.num_poc_st_curr_after++] = n;
     if (q->flags & VA_PICTURE_HEVC_RPS_LT_CURR) dp.poc_lt_curr[dp.num_poc_lt_curr++] = n;
   }
-  struct slot *sl = &d->s[x->slot];
+  struct slot *sl; int second = 0;
+again:
+  sl = &d->s[x->slot];
   struct v4l2_ext_control e[5] = {
     { .id = V4L2_CID_STATELESS_HEVC_SPS, .size = sizeof sps, .ptr = &sps }, { .id = V4L2_CID_STATELESS_HEVC_PPS, .size = sizeof pps, .ptr = &pps },
     { .id = V4L2_CID_STATELESS_HEVC_DECODE_PARAMS, .size = sizeof dp, .ptr = &dp },
@@ -445,6 +461,16 @@ static VAStatus EndPicture(VADriverContextP c, VAContextID id) {
     d->streaming = 1; t = OUT; if (xioctl(d->vfd, VIDIOC_STREAMON, &t)) { msg("STREAMON: %s", strerror(errno)); d->dead = 1; goto out; }
   }
   reap(d); r = VA_STATUS_SUCCESS;
+  if (bits_known < 16 && cap_wait(g, d, s->ci, 2000000000ull)) {
+    if (!k->err) bits_known = 16;
+    else {                                             /* the same picture once more, counted the other way */
+      bits_old = !bits_old; if (second) { bits_known++; goto out; }                    /* neither works: the picture is at fault. Ask again with the next one */
+      int from = x->slot, to = slot_get(d); if (to < 0) goto out;
+      memcpy(d->s[to].map, d->s[from].map, x->len); x->slot = to; second = 1; k->ts = ++d->n; k->err = 0;
+      for (int i = 0; i < x->ns; i++) x->sl[i].bit_size += (bits_old ? 8 : -8) * (int)x->sl[i].data_byte_offset;
+      goto again;
+    }
+  }
 out:
   UNLOCK; return r;
 }
@@ -531,6 +557,7 @@ static VAStatus DestroyBuffer(VADriverContextP c, VABufferID id);
 
 static VAStatus CreateImage(VADriverContextP c, VAImageFormat *f, int w, int h, VAImage *im) {
   D; int ten = f->fourcc == VA_FOURCC_P010; if (!ten && f->fourcc != VA_FOURCC_NV12) return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
+  if (w < 1 || h < 1 || w > 8192 || h > 8192) return VA_STATUS_ERROR_INVALID_PARAMETER;
   int i; LOCK; for (i = 0; i < NIMG && g->img[i].used; i++); if (i < NIMG) g->img[i].used = 1; UNLOCK;
   if (i == NIMG) return VA_STATUS_ERROR_ALLOCATION_FAILED;
   memset(im, 0, sizeof *im); im->image_id = IMG0 + i; im->format = ten ? fmts[1] : fmts[0]; im->width = w; im->height = h; im->num_planes = 2;
@@ -548,6 +575,10 @@ static VAStatus GetImage(VADriverContextP c, VASurfaceID id, int x, int y, unsig
   D; VAStatus r = SyncSurface(c, id); if (r) return r;
   unsigned i = im - IMG0; if (i >= NIMG || !g->img[i].used) return VA_STATUS_ERROR_INVALID_IMAGE;
   LOCK; struct surf *s = S(g, id); VAImage *v = &g->img[i].v; struct vbuf *b = B(g, v->buf);
+  if (s && b && s->small) {                          /* a picture made smaller by the graphics chip */
+    struct shr_dst *k = s->small; int fits = !x && !y && w <= v->width && h <= v->height && (int)w <= k->w && (int)h <= k->h && (v->format.fourcc == VA_FOURCC_P010) == !!k->ten; uint8_t *d = b->data; struct shr *q = g->shr; UNLOCK;
+    return !fits || shr_read(q, k, (uint8_t *[2]){ d + v->offsets[0], d + v->offsets[1] }, (uint32_t[2]){ v->pitches[0], v->pitches[1] }, w, h) ? VA_STATUS_ERROR_OPERATION_FAILED : VA_STATUS_SUCCESS;
+  }
   if (!s || !b || !s->d || x || y || w > v->width || h > v->height || (int)w > s->d->w || (int)h > ALIGN(s->d->h, 8) || (v->format.fourcc == VA_FOURCC_P010) != s->d->ten) { UNLOCK; return VA_STATUS_ERROR_OPERATION_FAILED; }
   struct dec *d = s->d; struct cap *k = &d->c[s->ci];
   if (!k->map) { void *m = mmap(NULL, k->size, PROT_READ, MAP_SHARED, k->dfd, 0); if (m == MAP_FAILED) { UNLOCK; return VA_STATUS_ERROR_OPERATION_FAILED; } k->map = m; }
@@ -648,6 +679,7 @@ static VAStatus QueryConfigAttributes(VADriverContextP c, VAConfigID id, VAProfi
 
 static VAStatus CreateSurfaces2(VADriverContextP c, unsigned f, unsigned w, unsigned h, VASurfaceID *l, unsigned n, VASurfaceAttrib *a, unsigned na) {
   D; int ten = f == VA_RT_FORMAT_YUV420_10; if (!ten && f != VA_RT_FORMAT_YUV420) return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+  if (w < 1 || h < 1 || w > 4096 || h > 4096) return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
   for (unsigned i = 0; i < na; i++) if (a[i].type == VASurfaceAttribMemoryType && a[i].flags & VA_SURFACE_ATTRIB_SETTABLE && a[i].value.value.i != VA_SURFACE_ATTRIB_MEM_TYPE_VA) return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
   LOCK; unsigned k = 0;
   for (int i = 0; i < NSURF && k < n; i++) if (!g->surf[i].used) { g->surf[i] = (struct surf){ .used = 1, .w = w, .h = h, .ten = ten }; l[k++] = SURF0 + i; }
@@ -695,7 +727,9 @@ static VAStatus DestroyBuffer(VADriverContextP c, VABufferID id) {
 }
 static VAStatus BufferSetNumElements(VADriverContextP c, VABufferID id, unsigned n) { D; struct vbuf *b = B(g, id); if (!b || n > b->n) return VA_STATUS_ERROR_INVALID_BUFFER; b->n = n; return VA_STATUS_SUCCESS; }
 static VAStatus MapBuffer(VADriverContextP c, VABufferID id, void **p) { D; struct vbuf *b = B(g, id); if (!b) return VA_STATUS_ERROR_INVALID_BUFFER; *p = b->data; return VA_STATUS_SUCCESS; }
+#if VA_CHECK_VERSION(1, 21, 0)
 static VAStatus MapBuffer2(VADriverContextP c, VABufferID id, void **p, uint32_t f) { return MapBuffer(c, id, p); }
+#endif
 static VAStatus UnmapBuffer(VADriverContextP c, VABufferID id) { return VA_STATUS_SUCCESS; }
 
 #define NO return VA_STATUS_ERROR_UNIMPLEMENTED
@@ -734,12 +768,17 @@ static VAStatus QueryVideoProcPipelineCaps(VADriverContextP c, VAContextID x, VA
   p->max_input_width = p->max_input_height = p->max_output_width = p->max_output_height = 4096; p->min_input_width = p->min_input_height = p->min_output_width = p->min_output_height = 32; return VA_STATUS_SUCCESS;
 }
 
-#define INIT3(a,b) __vaDriverInit_##a##_##b
-#define INIT2(a,b) INIT3(a,b)
-#define INIT INIT2(VA_MAJOR_VERSION, VA_MINOR_VERSION)
-VAStatus INIT(VADriverContextP c) __attribute__((visibility("default")));
-VAStatus INIT(VADriverContextP c) {
+/* libva looks for __vaDriverInit_1_N with its own N, then for lower ones. The tables only ever grew at the end, so one program can answer to all of them. */
+static VAStatus init(VADriverContextP c);
+#define OLD(n) VAStatus __vaDriverInit_1_##n(VADriverContextP c) __attribute__((visibility("default"))); VAStatus __vaDriverInit_1_##n(VADriverContextP c) { return init(c); }
+OLD(10) OLD(11) OLD(12) OLD(13) OLD(14) OLD(15) OLD(16) OLD(17) OLD(18) OLD(19) OLD(20) OLD(21) OLD(22) OLD(23)
+#if VA_MINOR_VERSION > 23
+#define INIT2(n) OLD(n)
+INIT2(VA_MINOR_VERSION)
+#endif
+static VAStatus init(VADriverContextP c) {
   struct drv *g = calloc(1, sizeof *g); if (!g) return VA_STATUS_ERROR_ALLOCATION_FAILED;
+  const char *ob = getenv("RPIHEVC_OLD_BITS"); if (ob) { bits_old = *ob != '0'; bits_known = 16; }
   if (find_dev(g)) { msg("no Raspberry Pi HEVC decoder that this user may open"); free(g); return VA_STATUS_ERROR_OPERATION_FAILED; }
   pthread_mutex_init(&g->m, NULL); c->pDriverData = g;
   c->version_major = VA_MAJOR_VERSION; c->version_minor = VA_MINOR_VERSION; c->max_profiles = 3; c->max_entrypoints = 1; c->max_attributes = 8;
@@ -751,7 +790,10 @@ VAStatus INIT(VADriverContextP c) {
   V(BeginPicture); V(RenderPicture); V(EndPicture); V(SyncSurface); V(QuerySurfaceStatus); V(QuerySurfaceError); V(PutSurface); V(QueryImageFormats); V(CreateImage); V(DeriveImage);
   V(DestroyImage); V(SetImagePalette); V(GetImage); V(PutImage); V(QuerySubpictureFormats); V(CreateSubpicture); V(DestroySubpicture); V(SetSubpictureImage); V(SetSubpictureChromakey);
   V(SetSubpictureGlobalAlpha); V(AssociateSubpicture); V(DeassociateSubpicture); V(QueryDisplayAttributes); V(GetDisplayAttributes); V(SetDisplayAttributes);
-  V(CreateSurfaces2); V(QuerySurfaceAttributes); V(ExportSurfaceHandle); V(SyncSurface2); V(MapBuffer2);
+  V(CreateSurfaces2); V(QuerySurfaceAttributes); V(ExportSurfaceHandle); V(SyncSurface2);
+#if VA_CHECK_VERSION(1, 21, 0)
+  V(MapBuffer2);
+#endif
   if (c->vtable_vpp) { c->vtable_vpp->vaQueryVideoProcFilters = QueryVideoProcFilters; c->vtable_vpp->vaQueryVideoProcFilterCaps = QueryVideoProcFilterCaps; c->vtable_vpp->vaQueryVideoProcPipelineCaps = QueryVideoProcPipelineCaps; }
   return VA_STATUS_SUCCESS;
 }

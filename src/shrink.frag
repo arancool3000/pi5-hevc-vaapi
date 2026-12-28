@@ -3,11 +3,14 @@
 // 10 bit in: a column is 128 bytes = 32 words = 96 samples wide, three 10-bit samples in a word.  8 bit in: 128 samples, four in a word.
 layout(constant_id = 0) const int TEN = 1;      // samples coming in have 10 bits
 layout(constant_id = 1) const int UV = 0;       // this pass writes the colour plane
-layout(constant_id = 2) const int OUT10 = 1;    // the new picture is P010, not NV12
 layout(constant_id = 3) const int HALF = 0;     // exactly half the size, from the top left corner: far fewer steps
 layout(std430, set = 0, binding = 0) readonly buffer S { uint word[]; };
 layout(push_constant) uniform P { vec2 scale, off; ivec2 lo, hi; int base, colh; } p;
+#ifdef WHOLE
+layout(location = 0) out uvec4 o;        // P010: the same shader, writing whole numbers
+#else
 layout(location = 0) out vec4 o;
+#endif
 
 float one(int s, int y) {                       // sample number s of row y
   if (TEN == 1) {
@@ -44,5 +47,9 @@ void main() {
     vec2 f = gl_FragCoord.xy * p.scale + p.off; ivec2 i = ivec2(floor(f)); f -= vec2(i);
     v = mix(mix(at(i), at(i + ivec2(1, 0)), f.x), mix(at(i + ivec2(0, 1)), at(i + ivec2(1, 1)), f.x), f.y);
   }
-  o = vec4(v * (OUT10 == 1 ? (TEN == 1 ? 64.0 : 256.0) / 65535.0 : (TEN == 1 ? 0.25 : 1.0) / 255.0), 0.0, 1.0);
+#ifdef WHOLE
+  o = uvec4(uvec2(v * (TEN == 1 ? 64.0 : 256.0) + 0.5), 0u, 1u);
+#else
+  o = vec4(v * ((TEN == 1 ? 0.25 : 1.0) / 255.0), 0.0, 1.0);
+#endif
 }

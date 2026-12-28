@@ -76,10 +76,11 @@ int main(int argc, char **argv) {
     struct shr_job j = { 0, 0, t[n].w, t[n].h, t[n].ten, colh, (size_t)ah * 128 }; double b, ms; int runs = argc > 1 ? atoi(argv[1]) : 40; double busy = 0; int gap = getenv("GAP") ? atoi(getenv("GAP")) : 0;   /* GAP: rest so many microseconds between pictures, as a player does */
     for (int i = 0; i < runs; i++) { b = now(); if (shr_run(s, a, &o, &j)) { puts("run failed"); return 1; } busy += now() - b; if (gap) usleep(gap); }
     ms = busy / runs; double worst = 0, sx = (double)t[n].w / t[n].W, sy = (double)t[n].h / t[n].H, k = (t[n].T ? (t[n].ten ? 64. : 256.) : (t[n].ten ? .25 : 1.) * 257.);
-    for (int i = 0; i < 2; i++) { uint16_t *q = back(&o, i); int w = i ? o.w / 2 : o.w, h = i ? o.h / 2 : o.h;
+    int wide = t[n].T ? 2 : 1, same = 1; uint8_t *cp[2] = { malloc((size_t)o.w * o.h * 2 + 64), malloc((size_t)(o.w + 1) * (o.h + 1) + 64) }; uint32_t pi[2] = { o.w * wide, (o.w + 1) / 2 * 2 * wide }; double r0 = now(); int rr = shr_read(s, &o, cp, pi, o.w, o.h); r0 = now() - r0;
+    for (int i = 0; i < 2; i++) { uint16_t *q = back(&o, i); for (size_t z = 0; z < (size_t)(i ? o.w / 2 * (o.h / 2) : o.w * o.h) && !rr; z++) for (int c = 0; c <= i; c++) { size_t at = z * (1 + i) + c; int v = wide == 2 ? ((uint16_t *)cp[i])[at] : cp[i][at] * 257; if (abs(v - q[z * 2 + c]) > (wide == 2 ? 0 : 128)) same = 0; } int w = i ? o.w / 2 : o.w, h = i ? o.h / 2 : o.h;
       for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) for (int c = 0; c <= i; c++) { double e = fabs(q[((size_t)y * w + x) * 2 + c] - k * want(t[n].ten, i, c, (x + .5) * sx - (i ? .25 * sx + .25 : .5), (y + .5) * sy - .5, t[n].w, t[n].h)); if (e > worst) worst = e; }
       free(q); }
-    int ok = worst <= (t[n].T ? 40 : 200); faults += !ok; printf("%s  %-36s %5.2f ms, biggest difference %.2f steps of %s\n", ok ? "ok   " : "FAULT", t[n].n, ms, worst / (t[n].T ? 64 : 257), t[n].T ? "1023" : "255"); shr_forget(s, a); shr_drop(s, &o); free(px); close(fd);
+    int ok = worst <= (t[n].T ? 40 : 200) && same && !rr; free(cp[0]); free(cp[1]); faults += !ok; printf("%s  %-36s %5.2f ms, biggest difference %.2f steps of %s; copied back in %.1f ms%s\n", ok ? "ok   " : "FAULT", t[n].n, ms, worst / (t[n].T ? 64 : 257), t[n].T ? "1023" : "255", r0, rr ? " FAILED" : same ? ", the same" : ", NOT the same"); shr_forget(s, a); shr_drop(s, &o); free(px); close(fd);
   }
   shr_close(s); printf("%d faults\n", faults); return faults != 0;
 }
