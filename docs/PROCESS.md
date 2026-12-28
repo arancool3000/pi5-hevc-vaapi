@@ -74,7 +74,7 @@ HDR at 30 fps is fine. At 60 fps, fitting the brightness onto an ordinary screen
 
 ## 7. What was tested in the end
 
-- 4K60 three times 9 seconds: 14, 6 and 5 of about 540 frames dropped; one later run of 6 seconds: 13 of about 350
+- 4K60 three times 9 seconds: 14, 6 and 5 of about 540 frames dropped; later short runs: 13 of about 350, and 14 of about 300 with a freshly downloaded copy
 - 12 damaged 1080p files and 6 damaged 4K60 files: no crash, no hang
 - 23 jumps in 8 seconds: still on the chip, still made smaller
 - a playlist that changes between H.265 and H.264, 4K and 1080p, SDR and HDR
