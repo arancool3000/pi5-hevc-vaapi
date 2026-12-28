@@ -58,15 +58,22 @@ What answered it was counting the graphics time of each program separately (`/pr
 | mpv drawing it | 5.5 ms |
 | the desktop putting it on the (hidden) screen | about 5.4 ms |
 
-The step was quick; it was waiting for its turn. Drawing one full 1080p layer simply costs this chip about 5 ms, whatever mpv's settings. The sum is 14.5 of the 16.7 ms a frame has at 60 fps, which is why a few are still lost.
+The step was quick; it was waiting for its turn. Drawing one full 1080p layer simply costs this chip about 5 ms, whatever mpv's settings. The sum is 14.5 of the 16.7 ms a frame has at 60 fps. That is just enough: see "mistakes" for how long it took to notice.
 
 Removing one layer by giving the pictures straight to the desktop (`--vo=dmabuf-wayland`) works for 8 bit. For 10 bit, mpv refuses, because KDE's compositor does not know the packed format.
 
 ## 5. HDR
 
-HDR at 30 fps is fine. At 60 fps, fitting the brightness onto an ordinary screen costs too much: 39 to 66% of the frames were lost. A lighter curve (`mobius`) brings that to 12 to 15%. Hard clipping was no faster than that and looks worse, so it is not used.
+HDR at 30 fps is fine. At 60 fps, fitting the brightness onto an ordinary screen costs too much: 39 to 66% of the frames were lost. A lighter curve (`mobius`) brings that to about 12%, all the time. Hard clipping was no faster than that and looks worse, so it is not used.
 
 ## 6. Mistakes worth knowing about
+
+- **Measuring only the start.** For most of the day 4K60 was thought to lose 1 to 5% of its frames, from clips of 5 to 9 seconds. A 40-second clip, read every 4 seconds, showed that 5 to 15 frames are lost while the player starts, and then 0 or 1 in the next 36 seconds. An endless loop did not show it either, because mpv sets its counter back to zero each time round. The table in section 3 is such a short measurement: its last rows are mostly the start.
+
+| Lost after the start | without the smaller pictures | with them |
+|---|---|---|
+| 4K60 | 9% | 0 to 1 frame in 36 s |
+| 4K60 HDR | 38% | 12% |
 
 - **A test clip that ended too early.** Played at double speed, an 8-bit clip was over before the measurement was. It made 8-bit look three times cheaper than it is, and for a while pointed in the wrong direction.
 - **Another job on the machine.** A chess engine started during one round and took half the processor. Those numbers were thrown away, and from then on its use was recorded with each run.

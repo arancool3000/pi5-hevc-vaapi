@@ -6,12 +6,12 @@ The Raspberry Pi 5 and 500/500+ have a chip that decodes H.265 (HEVC) video, but
 |---|---|---|
 | 24 fps, 10-bit, 50 Mbit/s | 59% of frames dropped, processor 93% busy | **0 dropped, 5% busy** |
 | 30 fps, 10-bit HDR (HLG) | 50% dropped, 93% busy | **0 dropped, 6 to 9% busy** |
-| 60 fps, 10-bit, 60 Mbit/s | 64% dropped, 95% busy | **1 to 5% dropped, 14% busy** |
-| 60 fps, 10-bit HDR | 63% dropped, 95% busy | 12 to 15% dropped, 12% busy |
+| 60 fps, 10-bit, 60 Mbit/s | 64% dropped, 95% busy | **5 to 15 frames lost while starting, then 0 to 1 in 36 s, 14% busy** |
+| 60 fps, 10-bit HDR | 63% dropped, 95% busy | about 12% dropped, 12% busy |
 
 Decoding alone, without drawing, on a 61 Mbit/s 4K 10-bit clip: 132 frames a second on the chip, 22 on the four cores.
 
-Measured in December 2026 on a Pi 500+ (16 GB, normal 2.4 GHz clock) with Ubuntu 26.04, Linux 7.0.0-1024-raspi, Mesa 26.2.4, mpv 0.41 and KDE Plasma 6.6, on a hidden 1920x1080 desktop. "Dropped" is mpv's own count over 5 to 9 seconds of film.
+Measured in December 2026 on a Pi 500+ (16 GB, normal 2.4 GHz clock) with Ubuntu 26.04, Linux 7.0.0-1024-raspi, Mesa 26.2.4, mpv 0.41 and KDE Plasma 6.6, on a hidden 1920x1080 desktop. "Dropped" is mpv's own count: over 40 seconds at 60 fps, 24 seconds for 60 fps HDR, and 5 to 9 seconds for the others and for the processor.
 
 ## Try it
 
@@ -28,7 +28,7 @@ To keep it, copy the lines of [mpv.conf](mpv.conf) to `~/.config/mpv/mpv.conf` a
 
 - **`gpu-api=opengl`**: left alone, mpv chooses Vulkan here, cannot take the chip's pictures, and silently goes back to the processor.
 - **`profile=fast`**: with mpv's normal settings the same 24 fps film dropped 94 frames in 7 seconds.
-- **the `uhd60` profile**: at 50 and 60 fps it lets the driver make the pictures half as big first. Without it about 9% of the frames are lost.
+- **the `uhd60` profile**: at 50 and 60 fps it lets the driver make the pictures half as big first. Without it 9% of the frames are lost all the time (38% with HDR).
 
 ## Where it was tested
 
@@ -56,7 +56,7 @@ On Raspberry Pi OS with FFmpeg 5.1 add `-threads 1`: with more threads that vers
 
 **Not known yet:**
 
-- Nobody has watched it on a real screen. All playing was measured on a hidden 1920x1080 desktop.
+- Nobody has watched it on a real screen. All playing was measured on a hidden 1920x1080 desktop. There it ran for 10 minutes, repeating two clips, with steady memory (under 5 MB more), always on the chip, at 43 °C at most.
 - Films from discs or phones. The clips were a [camera shot of the Ultra Video Group](https://ultravideo.fi/), versions of it, and pictures made by a computer.
 
 ## Safety
