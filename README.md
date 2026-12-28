@@ -4,7 +4,7 @@ The Raspberry Pi 5 and 500/500+ have a chip that decodes H.265 (HEVC) video, but
 
 | 4K video in mpv | Processor only | With this driver |
 |---|---|---|
-| 24 fps, 10-bit, 50 Mbit/s | 58% of frames dropped, processor 93% busy | **0 dropped, 5% busy** |
+| 24 fps, 10-bit, 50 Mbit/s | 59% of frames dropped, processor 93% busy | **0 dropped, 5% busy** |
 | 30 fps, 10-bit HDR (HLG) | 50% dropped, 93% busy | **0 dropped, 6 to 9% busy** |
 | 60 fps, 10-bit, 60 Mbit/s | 64% dropped, 95% busy | **1 to 4% dropped, 14% busy** |
 | 60 fps, 10-bit HDR | 63% dropped, 95% busy | 12 to 15% dropped, 12% busy |
